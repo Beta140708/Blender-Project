@@ -1,0 +1,197 @@
+import bpy
+import math
+import re
+from mathutils import Quaternion, Vector
+
+ARMATURE_NAME = "gipsy danger01_ARM"
+FPS = 24
+DURATION = 5
+ACCELERATION_START = 100.0
+ACCELERATION_END = 101.0
+WALK_PACE = 0.26
+RUN_PACE = 0.55
+WEIGHT = 1.0
+SHAKE = 1.0
+
+scene = bpy.context.scene
+arm = bpy.data.objects[ARMATURE_NAME]
+bones = arm.data.bones
+P = "ValveBiped.Bip01_"
+
+if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+arm.animation_data_clear()
+arm.location = (0, 0, 0)
+for pb in arm.pose.bones:
+    pb.matrix_basis.identity()
+    pb.rotation_mode = 'QUATERNION'
+
+def smooth(x):
+    x = max(0.0, min(1.0, x))
+    return x * x * (3 - 2 * x)
+
+def mix(a, b, t):
+    return a + (b - a) * t
+
+def rotate(name, frame, x=0.0, y=0.0, z=0.0):
+    if name not in bones:
+        return
+    pb = arm.pose.bones[name]
+    rest = bones[name].matrix_local.to_quaternion()
+    q = (Quaternion((0, 0, 1), math.radians(z))
+         @ Quaternion((0, 1, 0), math.radians(y))
+         @ Quaternion((1, 0, 0), math.radians(x)))
+    pb.rotation_quaternion = rest.inverted() @ q @ rest
+    pb.keyframe_insert('rotation_quaternion', frame=frame)
+
+fingers = []
+for bone in bones:
+    match = re.match(r"ValveBiped\.Bip01_([RL])_Finger([0-4])[12]?$", bone.name)
+    if match:
+        fingers.append((bone.name, match.group(1), match.group(2) == "0"))
+
+def impact(u):
+    return 0.0 if u < 0 else u * 7 * math.exp(1 - u * 7)
+
+def bounce(u):
+    return 0.0 if u < 0 else math.exp(-u * 3.5) * math.sin(u * 14)
+
+def turn_x(vector, degrees):
+    return Quaternion((1, 0, 0), math.radians(degrees)) @ vector
+
+def ankle(side, thigh, knee):
+    hip_pos = bones[P + side + "_Thigh"].head_local
+    knee_pos = bones[P + side + "_Calf"].head_local
+    ankle_pos = bones[P + side + "_Foot.001"].head_local
+    return hip_pos + turn_x(knee_pos - hip_pos, thigh) + turn_x(ankle_pos - knee_pos, thigh + knee)
+
+ankle_height = bones[P + "R_Foot.001"].head_local.z
+
+total = FPS * DURATION
+phase = 0.0
+forward = 0.0
+previous_foot = {}
+positions = []
+shakes = []
+last_hit = -100.0
+hit_force = 0.0
+steps = 0
+
+for f in range(1, total + 1):
+    t = (f - 1) / FPS
+    s = smooth((t - ACCELERATION_START) / (ACCELERATION_END - ACCELERATION_START))
+    amp = 1.0
+    pace = mix(WALK_PACE, RUN_PACE, s)
+    if f > 1:
+        phase += 2 * math.pi * pace / FPS
+
+    count = int((phase + math.pi / 2) // math.pi)
+    if count > steps:
+        steps = count
+        last_hit = t
+        hit_force = mix(0.7, 1.4, s) * amp * WEIGHT
+    hit = impact(t - last_hit) * hit_force
+    vibration = bounce(t - last_hit) * hit_force
+
+    foot = {}
+    sole = {}
+    for side, offset in (("R", 0.0), ("L", math.pi)):
+        p = phase + offset
+        swing = math.sin(p)
+        lifted = max(0.0, math.cos(p))
+        base = mix(5, 18, s) * amp + 6 * hit
+        thigh = -(mix(22, 40, s) * swing * amp + base * 0.55)
+        knee = base + mix(48, 88, s) * lifted ** 1.6 * amp
+
+        heel = max(0.0, math.sin(p + 0.15)) ** 8
+        toe = max(0.0, -math.sin(p - 0.25)) ** 6
+        tilt = (-13 * heel + 24 * toe) * amp
+
+        rotate(P + side + "_Thigh", f, x=thigh)
+        rotate(P + side + "_Calf", f, x=knee)
+        rotate(P + side + "_Foot.001", f, x=-(thigh + knee) + tilt)
+        foot[side] = ankle(side, thigh, knee)
+        lowest = min(turn_x(Vector((0, -6, -ankle_height)), tilt).z,
+                     turn_x(Vector((0, 3, -ankle_height)), tilt).z)
+        sole[side] = foot[side].z + lowest
+
+        q = p + math.pi - 0.35
+        outward = 1 if side == "L" else -1
+        upper_arm = -mix(13, 36, s) * math.sin(q) * amp + 2.5 * vibration
+        elbow = -(mix(12, 68, s) + mix(7, 14, s) * math.sin(q - 0.4)) * amp - 3 * hit
+        rotate(P + side + "_Clavicle", f, y=-outward * (2.5 * math.sin(q) * amp - 3 * hit),
+               z=-outward * mix(3, 7, s) * math.sin(q) * amp)
+        rotate(P + side + "_UpperArm", f, x=upper_arm, y=-outward * mix(2, 6, s) * amp)
+        rotate(P + side + "_Forearm", f, x=elbow)
+        rotate(P + side + "_Hand", f, x=-6 * math.sin(q - 0.8) * amp + 4 * vibration,
+               z=outward * 8 * math.sin(q - 0.6) * amp)
+
+    for name, side, thumb in fingers:
+        curl = mix(9, 26, s) * amp * (0.4 if thumb else 1.0)
+        rotate(name, f, y=curl if side == "L" else -curl)
+
+    lean = mix(4, 15, s) * amp
+    twist = mix(5, 9, s) * math.sin(phase) * amp
+    roll = mix(3.0, 2.0, s) * math.cos(phase) * amp
+    rotate(P + "Spine", f, x=lean * 0.6 + 2.0 * hit, y=roll * 0.6)
+    rotate(P + "Spine1", f, x=lean * 0.4 + 1.0 * hit, z=twist * 0.5)
+    rotate(P + "Spine2", f, x=1.2 * vibration, y=roll * 0.4, z=twist * 0.5)
+    look = 14 * math.sin(t * 0.7) * amp * (1 - s)
+    rotate(P + "Neck1", f, x=-lean * 0.6 - 1.5 * hit, z=-twist * 0.6 + look * 0.4)
+    rotate(P + "Head1", f, x=-lean * 0.2, z=look * 0.6)
+
+    opening = mix(0, 28, s) + 2 * math.sin(t * 1.3) * amp
+    rotate("ValveBiped.L_wing", f, z=opening, y=-mix(0, 16, s) + 7 * vibration)
+    rotate("ValveBiped.R_wing", f, z=-opening, y=mix(0, 16, s) - 7 * vibration)
+
+    support = "L" if math.cos(phase) > 0 else "R"
+    if f > 1:
+        push = foot[support].y - previous_foot[support]
+        forward -= max(0.0, push) * (1 + 0.35 * s)
+    previous_foot = {side: v.y for side, v in foot.items()}
+
+    jump = mix(0.0, 2.0, s) * abs(math.sin(phase))
+    height = -min(sole["R"], sole["L"]) + jump
+    sway = mix(1.3, 0.6, s) * math.cos(phase) * amp
+
+    arm.location = (sway, forward, height)
+    arm.keyframe_insert('location', frame=f)
+    positions.append(forward)
+    shakes.append(bounce(t - last_hit) * hit_force * SHAKE)
+
+scene.render.fps = FPS
+scene.frame_start = 1
+scene.frame_end = total
+
+old_floor = bpy.data.objects.get("Pavimento")
+if old_floor:
+    bpy.data.objects.remove(old_floor, do_unlink=True)
+m = 1500
+mesh = bpy.data.meshes.new("Pavimento")
+mesh.from_pydata([(-m, -m, 0), (m, -m, 0), (m, m, 0), (-m, m, 0)], [], [(0, 1, 2, 3)])
+scene.collection.objects.link(bpy.data.objects.new("Pavimento", mesh))
+
+cam = bpy.data.objects.get("CameraCorsa")
+if not cam:
+    cam = bpy.data.objects.new("CameraCorsa", bpy.data.cameras.new("CameraCorsa"))
+    scene.collection.objects.link(cam)
+cam.animation_data_clear()
+cam.data.lens = 35
+cam.data.clip_end = 10000
+
+camera_offset = Vector((-122, -128, 9))
+follow = positions[0]
+for f, y in enumerate(positions, start=1):
+    follow += (y - follow) * 0.12
+    shake = shakes[f - 1]
+    place = Vector((0, follow, 0)) + camera_offset
+    target = Vector((0, follow + (y - follow) * 0.5, 36))
+    cam.location = place + Vector((0, 0, shake * 1.2))
+    cam.rotation_euler = (target - place).to_track_quat('-Z', 'Y').to_euler()
+    cam.keyframe_insert('location', frame=f)
+    cam.keyframe_insert('rotation_euler', frame=f)
+scene.camera = cam
+
+scene.frame_set(1)
+print("Done! Press Space to play the animation.")
